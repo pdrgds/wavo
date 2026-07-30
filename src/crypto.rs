@@ -1,6 +1,9 @@
+use aes::Aes256;
 use anyhow::{anyhow, Result};
+use cbc::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Digest, Sha256};
 
 pub const AUDIO_INFO: &[u8] = b"WhatsApp Audio Keys";
 
@@ -26,11 +29,6 @@ pub fn derive_keys(media_key: &[u8]) -> Result<MediaKeys> {
     keys.mac_key.copy_from_slice(&okm[48..80]);
     Ok(keys)
 }
-
-use aes::Aes256;
-use cbc::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Digest;
 
 pub fn verify_enc_sha256(blob: &[u8], expected: &[u8]) -> Result<()> {
     if expected.is_empty() {
