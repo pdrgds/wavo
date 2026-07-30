@@ -35,6 +35,8 @@ struct Args {
     store: PathBuf,
 }
 
+const FILTER_SEARCH_DEPTH: usize = 2000;
+
 fn ensure_model(dir: &std::path::Path, model: &str) -> Result<PathBuf> {
     let path = transcribe::model_path_in(dir, model);
     if path.exists() {
@@ -65,10 +67,16 @@ fn main() -> Result<()> {
 
     let store = wa_store::BridgeStore::open(&args.store)
         .context("opening the whatsapp-bridge store")?;
-    let mut notes = store.list_voice_notes(args.limit)?;
+    let pool = if args.from.is_some() {
+        args.limit.max(FILTER_SEARCH_DEPTH)
+    } else {
+        args.limit
+    };
+    let mut notes = store.list_voice_notes(pool)?;
     if let Some(f) = &args.from {
         let f = f.to_lowercase();
         notes.retain(|n| n.label().to_lowercase().contains(&f));
+        notes.truncate(args.limit);
     }
     if notes.is_empty() {
         println!("No received voice notes found.");

@@ -62,6 +62,9 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
 
 fn download(url: &str) -> Result<Vec<u8>> {
     let body = ureq::get(url)
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .build()
         .header("User-Agent", "WhatsApp/2.23.20.0")
         .call()?
         .body_mut()
