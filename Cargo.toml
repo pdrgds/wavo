@@ -13,7 +13,7 @@ directories = "6.0"
 ratatui = "0.30"
 rusqlite = { version = "0.40", features = ["bundled"] }
 ureq = "3.3"
-whisper-rs = "0.16"
+whisper-rs = { version = "0.16", features = ["metal"] }
 
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
