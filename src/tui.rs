@@ -1,9 +1,17 @@
+use crate::cache::Cache;
 use crate::model::VoiceNote;
+use crate::transcribe::Transcriber;
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Text;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
 
 pub enum Status {
     Idle,
@@ -75,6 +83,29 @@ impl App {
     }
 }
 
+pub enum Job {
+    Transcribe { note: VoiceNote, force: bool },
+}
+
+pub enum WorkerMsg {
+    Done { msg_id: String, text: String },
+    Failed { msg_id: String, error: String },
+}
+
+impl App {
+    pub fn apply(&mut self, msg: WorkerMsg) {
+        match msg {
+            WorkerMsg::Done { text, .. } => {
+                self.preview = Some(text);
+                self.status = Status::Idle;
+            }
+            WorkerMsg::Failed { error, .. } => {
+                self.status = Status::Failed(error);
+            }
+        }
+    }
+}
+
 pub fn draw(f: &mut Frame, app: &App, cached: &std::collections::HashSet<String>) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -122,6 +153,129 @@ pub fn draw(f: &mut Frame, app: &App, cached: &std::collections::HashSet<String>
         "↑↓ move   ⏎ transcribe   / filter   y copy   r re-transcribe   q quit".into()
     };
     f.render_widget(Paragraph::new(help), outer[1]);
+}
+
+pub fn spawn_worker(
+    jobs: Receiver<Job>,
+    out: Sender<WorkerMsg>,
+    store_root: PathBuf,
+    cache_dir: PathBuf,
+    model_file: PathBuf,
+    model: String,
+    language: String,
+) {
+    std::thread::spawn(move || {
+        let cache = match Cache::open_at(&cache_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = out.send(WorkerMsg::Failed { msg_id: String::new(), error: e.to_string() });
+                return;
+            }
+        };
+        let transcriber = match Transcriber::load(&model_file, &model) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = out.send(WorkerMsg::Failed { msg_id: String::new(), error: e.to_string() });
+                return;
+            }
+        };
+
+        for job in jobs {
+            let Job::Transcribe { note, force } = job;
+            let msg_id = note.msg_id.clone();
+            let result = (|| -> Result<String> {
+                if !force {
+                    if let Some(t) = cache.get_transcript(&note.msg_id, &note.chat_jid, &model, &language)? {
+                        return Ok(t);
+                    }
+                }
+                let path = crate::media::acquire(&note, &store_root, &cache)?;
+                let pcm = crate::transcribe::decode_to_pcm(&path)?;
+                let secs = pcm.len() as f64 / crate::transcribe::SAMPLE_RATE as f64;
+                let started = Instant::now();
+                let text = transcriber.transcribe(&pcm, &language)?;
+                cache.put_audio(&note.msg_id, &note.chat_jid, &path.to_string_lossy(),
+                    std::fs::metadata(&path)?.len() as i64, Some(secs))?;
+                cache.put_transcript(&note.msg_id, &note.chat_jid, &model, &language,
+                    &text, started.elapsed().as_millis() as i64)?;
+                Ok(text)
+            })();
+
+            let _ = match result {
+                Ok(text) => out.send(WorkerMsg::Done { msg_id, text }),
+                Err(e) => out.send(WorkerMsg::Failed { msg_id, error: e.to_string() }),
+            };
+        }
+    });
+}
+
+pub fn run(
+    mut app: App,
+    jobs: Sender<Job>,
+    results: Receiver<WorkerMsg>,
+    mut cached: HashSet<String>,
+) -> Result<()> {
+    let mut terminal = ratatui::init();
+    let outcome = (|| -> Result<()> {
+        loop {
+            terminal.draw(|f| draw(f, &app, &cached))?;
+
+            while let Ok(msg) = results.try_recv() {
+                if let WorkerMsg::Done { msg_id, .. } = &msg {
+                    cached.insert(msg_id.clone());
+                }
+                app.apply(msg);
+            }
+
+            if !event::poll(Duration::from_millis(100))? {
+                continue;
+            }
+            let Event::Key(key) = event::read()? else { continue };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+
+            if app.filtering {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => app.filtering = false,
+                    KeyCode::Backspace => { app.filter.pop(); app.selected = 0; }
+                    KeyCode::Char(c) => { app.filter.push(c); app.selected = 0; }
+                    _ => {}
+                }
+                continue;
+            }
+
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => break,
+                KeyCode::Down | KeyCode::Char('j') => { app.select_next(); app.preview = None; app.status = Status::Idle; }
+                KeyCode::Up | KeyCode::Char('k') => { app.select_prev(); app.preview = None; app.status = Status::Idle; }
+                KeyCode::Char('/') => { app.filtering = true; app.filter.clear(); }
+                KeyCode::Char('y') => {
+                    if let Some(text) = app.preview.clone() {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(text);
+                        }
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('r') => {
+                    if let Some(note) = app.current() {
+                        let force = key.code == KeyCode::Char('r');
+                        app.status = Status::Working;
+                        app.preview = None;
+                        let _ = jobs.send(Job::Transcribe { note, force });
+                    }
+                }
+                _ => {}
+            }
+
+            if app.should_quit {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    ratatui::restore();
+    outcome
 }
 
 #[cfg(test)]
@@ -202,5 +356,26 @@ mod tests {
         let rows = app.rows(&cached);
         assert!(rows[0].contains('✓'));
         assert!(!rows[1].contains('✓'));
+    }
+
+    #[test]
+    fn applies_a_completed_transcription() {
+        let mut app = app_with(2);
+        app.apply(WorkerMsg::Done {
+            msg_id: "m0".into(),
+            text: "olá".into(),
+        });
+        assert_eq!(app.preview.as_deref(), Some("olá"));
+        assert!(matches!(app.status, Status::Idle));
+    }
+
+    #[test]
+    fn applies_a_failed_transcription() {
+        let mut app = app_with(2);
+        app.apply(WorkerMsg::Failed {
+            msg_id: "m0".into(),
+            error: "media unavailable".into(),
+        });
+        assert!(matches!(app.status, Status::Failed(_)));
     }
 }
