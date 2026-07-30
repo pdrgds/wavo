@@ -48,21 +48,21 @@ impl BridgeStore {
         )?;
 
         let rows = stmt.query_map([limit as i64], |row| {
-            let chat_jid: String = row.get(1)?;
-            let sender: String = row.get(2)?;
-            let ts: String = row.get(3)?;
+            let chat_jid: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+            let sender: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let ts: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
             let chat_name: Option<String> = row.get(10)?;
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 chat_jid,
                 sender,
                 ts,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, Vec<u8>>(7)?,
-                row.get::<_, Vec<u8>>(8)?,
-                row.get::<_, Vec<u8>>(9)?,
+                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(5)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                row.get::<_, Option<Vec<u8>>>(7)?.unwrap_or_default(),
+                row.get::<_, Option<Vec<u8>>>(8)?.unwrap_or_default(),
+                row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
                 chat_name,
             ))
         })?;
@@ -180,6 +180,63 @@ mod tests {
     fn reports_a_missing_database_clearly() {
         let err = BridgeStore::open(std::path::Path::new("/nonexistent/store")).unwrap_err();
         assert!(err.to_string().contains("messages.db"));
+    }
+
+    fn write_store_fixture(dir: &std::path::Path) {
+        let messages = Connection::open(dir.join("messages.db")).unwrap();
+        messages
+            .execute_batch(
+                "CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, timestamp TEXT,
+                    media_type TEXT, filename TEXT, url TEXT, media_key BLOB,
+                    file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER, is_from_me INTEGER);
+                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT);
+                 INSERT INTO chats VALUES ('c1@s.whatsapp.net','Some Chat');",
+            )
+            .unwrap();
+        messages
+            .execute(
+                "INSERT INTO messages VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                rusqlite::params![
+                    "m1",
+                    "c1@s.whatsapp.net",
+                    "5521@s.whatsapp.net",
+                    "2026-01-01 10:00:00+00:00",
+                    "audio",
+                    "a.ogg",
+                    "http://x",
+                    vec![1u8, 2, 3],
+                    vec![4u8, 5, 6],
+                    vec![7u8, 8, 9],
+                    100i64,
+                    0i64
+                ],
+            )
+            .unwrap();
+        messages
+            .execute(
+                "INSERT INTO messages (id, chat_jid, media_type, timestamp, is_from_me) VALUES (?1,?2,?3,?4,?5)",
+                rusqlite::params!["m2", "c1@s.whatsapp.net", "audio", "2026-01-01 10:05:00+00:00", 0i64],
+            )
+            .unwrap();
+
+        let contacts = Connection::open(dir.join("whatsapp.db")).unwrap();
+        contacts
+            .execute_batch(
+                "CREATE TABLE whatsmeow_contacts (our_jid TEXT, their_jid TEXT, first_name TEXT,
+                    full_name TEXT, push_name TEXT, business_name TEXT);
+                 CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL);",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_note_with_null_columns_does_not_abort_the_whole_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_store_fixture(dir.path());
+        let store = BridgeStore::open(dir.path()).unwrap();
+        let notes = store.list_voice_notes(10).unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().any(|n| n.msg_id == "m2" && n.filename.is_empty()));
     }
 
     fn fixture() -> Connection {
