@@ -1,3 +1,4 @@
+mod cache;
 mod crypto;
 mod model;
 mod wa_store;
