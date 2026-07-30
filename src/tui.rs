@@ -1,4 +1,9 @@
 use crate::model::VoiceNote;
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Text;
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Frame;
 
 pub enum Status {
     Idle,
@@ -51,6 +56,72 @@ impl App {
     pub fn current(&self) -> Option<VoiceNote> {
         self.visible().get(self.selected).map(|n| (*n).clone())
     }
+
+    pub fn rows(&self, cached: &std::collections::HashSet<String>) -> Vec<String> {
+        self.visible()
+            .iter()
+            .map(|n| {
+                let when = chrono::DateTime::from_timestamp(n.timestamp, 0)
+                    .map(|d| d.format("%d %b %H:%M").to_string())
+                    .unwrap_or_else(|| "-".into());
+                let dur = format!(
+                    "~{}",
+                    crate::model::format_duration(crate::model::estimate_duration_secs(n.file_length))
+                );
+                let mark = if cached.contains(&n.msg_id) { "✓" } else { " " };
+                format!("{:<16} {:<28} {:>6} {}", when, n.label(), dur, mark)
+            })
+            .collect()
+    }
+}
+
+pub fn draw(f: &mut Frame, app: &App, cached: &std::collections::HashSet<String>) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(f.area());
+
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(outer[0]);
+
+    let items: Vec<ListItem> = app.rows(cached).into_iter().map(ListItem::new).collect();
+    let mut state = ListState::default();
+    state.select(Some(app.selected));
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(format!(
+            " wavo — {} voice notes ",
+            app.notes.len()
+        )))
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    f.render_stateful_widget(list, panes[0], &mut state);
+
+    let title = app
+        .current()
+        .map(|n| format!(" {} ", n.label()))
+        .unwrap_or_else(|| " — ".into());
+    let body = match &app.status {
+        Status::Working => "transcribing…".to_string(),
+        Status::Failed(e) => e.clone(),
+        Status::Idle => app
+            .preview
+            .clone()
+            .unwrap_or_else(|| "Press ⏎ to transcribe".into()),
+    };
+    f.render_widget(
+        Paragraph::new(Text::from(body))
+            .wrap(Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL).title(title)),
+        panes[1],
+    );
+
+    let help = if app.filtering {
+        format!("filter: {}", app.filter)
+    } else {
+        "↑↓ move   ⏎ transcribe   / filter   y copy   r re-transcribe   q quit".into()
+    };
+    f.render_widget(Paragraph::new(help), outer[1]);
 }
 
 #[cfg(test)]
@@ -112,5 +183,24 @@ mod tests {
         app.select_next();
         assert_eq!(app.selected, 0);
         assert!(app.visible().is_empty());
+    }
+
+    #[test]
+    fn renders_rows_with_name_and_duration() {
+        let app = app_with(2);
+        let rows = app.rows(&std::collections::HashSet::new());
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("Person 0"));
+        assert!(rows[0].contains("~0:01"));
+    }
+
+    #[test]
+    fn marks_rows_that_have_a_cached_transcript() {
+        let app = app_with(2);
+        let mut cached = std::collections::HashSet::new();
+        cached.insert("m0".to_string());
+        let rows = app.rows(&cached);
+        assert!(rows[0].contains('✓'));
+        assert!(!rows[1].contains('✓'));
     }
 }
