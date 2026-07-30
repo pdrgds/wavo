@@ -229,7 +229,7 @@ Not covered: ratatui rendering and whisper transcription accuracy. Both are brit
 ## Conventions
 
 - Zero code comments. Where intent is non-obvious, express it through naming, types, or a test.
-- Rust 2021 edition, `rustc` 1.94 or newer.
+- Rust 2021 edition, `rustc` **1.95 or newer** — `rusqlite` 0.40 pulls `libsqlite3-sys` 0.38, whose build script uses `cfg_select!`, stabilized in 1.95. Pinned via `rust-toolchain.toml`.
 
 ## Definition of done
 
