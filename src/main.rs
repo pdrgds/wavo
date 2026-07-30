@@ -59,6 +59,8 @@ fn ensure_model(dir: &std::path::Path, model: &str) -> Result<PathBuf> {
 }
 
 fn main() -> Result<()> {
+    whisper_rs::install_logging_hooks();
+
     let args = Args::parse();
 
     let store = wa_store::BridgeStore::open(&args.store)
