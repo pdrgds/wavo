@@ -8,6 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Text;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -202,8 +203,10 @@ pub fn spawn_worker(
                 let secs = pcm.len() as f64 / crate::transcribe::SAMPLE_RATE as f64;
                 let started = Instant::now();
                 let text = transcriber.transcribe(&pcm, &language)?;
+                let audio_bytes = std::fs::read(&path)?;
+                let sha = Sha256::digest(&audio_bytes);
                 cache.put_audio(&note.msg_id, &note.chat_jid, &path.to_string_lossy(),
-                    std::fs::metadata(&path)?.len() as i64, Some(secs))?;
+                    audio_bytes.len() as i64, Some(secs), sha.as_slice())?;
                 cache.put_transcript(&note.msg_id, &note.chat_jid, &model, &language,
                     &text, started.elapsed().as_millis() as i64)?;
                 Ok(text)

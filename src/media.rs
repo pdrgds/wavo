@@ -2,13 +2,22 @@ use crate::cache::Cache;
 use crate::crypto;
 use crate::model::VoiceNote;
 use anyhow::{anyhow, Context, Result};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub fn acquire(note: &VoiceNote, store_root: &Path, cache: &Cache) -> Result<PathBuf> {
     if let Some(a) = cache.get_audio(&note.msg_id, &note.chat_jid)? {
         let p = PathBuf::from(&a.path);
-        if p.exists() {
-            return Ok(p);
+        if let Ok(bytes) = std::fs::read(&p) {
+            let intact = match &a.sha256 {
+                Some(expected) if !expected.is_empty() => {
+                    Sha256::digest(&bytes).as_slice() == expected.as_slice()
+                }
+                _ => bytes.len() as i64 == a.bytes,
+            };
+            if intact {
+                return Ok(p);
+            }
         }
     }
 
@@ -16,10 +25,15 @@ pub fn acquire(note: &VoiceNote, store_root: &Path, cache: &Cache) -> Result<Pat
 
     let from_store = store_root.join(&note.chat_jid).join(&note.filename);
     if from_store.exists() {
-        std::fs::copy(&from_store, &dest).context("copying from bridge store")?;
-        let bytes = std::fs::metadata(&dest)?.len() as i64;
-        cache.put_audio(&note.msg_id, &note.chat_jid, &dest.to_string_lossy(), bytes, None)?;
-        return Ok(dest);
+        let bytes = std::fs::read(&from_store).context("reading from bridge store")?;
+        let matches = note.file_sha256.is_empty()
+            || Sha256::digest(&bytes).as_slice() == note.file_sha256.as_slice();
+        if matches {
+            write_atomic(&dest, &bytes)?;
+            let sha = Sha256::digest(&bytes);
+            cache.put_audio(&note.msg_id, &note.chat_jid, &dest.to_string_lossy(), bytes.len() as i64, None, sha.as_slice())?;
+            return Ok(dest);
+        }
     }
 
     if note.url.is_empty() || note.media_key.is_empty() {
@@ -33,9 +47,17 @@ pub fn acquire(note: &VoiceNote, store_root: &Path, cache: &Cache) -> Result<Pat
     })?;
     crypto::verify_enc_sha256(&blob, &note.file_enc_sha256)?;
     let plain = crypto::decrypt_media(&blob, &note.media_key, &note.file_sha256)?;
-    std::fs::write(&dest, &plain).context("writing decrypted audio")?;
-    cache.put_audio(&note.msg_id, &note.chat_jid, &dest.to_string_lossy(), plain.len() as i64, None)?;
+    write_atomic(&dest, &plain)?;
+    let sha = Sha256::digest(&plain);
+    cache.put_audio(&note.msg_id, &note.chat_jid, &dest.to_string_lossy(), plain.len() as i64, None, sha.as_slice())?;
     Ok(dest)
+}
+
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = dest.with_extension("part");
+    std::fs::write(&tmp, bytes).context("writing audio to temp file")?;
+    std::fs::rename(&tmp, dest).context("renaming temp audio file into place")?;
+    Ok(())
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
@@ -88,5 +110,58 @@ mod tests {
         let cache = crate::cache::Cache::open_at(&dir.path().join("cache")).unwrap();
         let err = acquire(&note("missing.ogg"), &dir.path().join("store"), &cache).unwrap_err();
         assert!(err.to_string().contains("unavailable"));
+    }
+
+    #[test]
+    fn rejects_a_bridge_store_file_that_does_not_match_the_recorded_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("store");
+        std::fs::create_dir_all(store_root.join("chat1")).unwrap();
+        std::fs::write(store_root.join("chat1/a.ogg"), b"wrong bytes entirely").unwrap();
+
+        let mut n = note("a.ogg");
+        n.file_sha256 = Sha256::digest(b"expected bytes").to_vec();
+
+        let cache = crate::cache::Cache::open_at(&dir.path().join("cache")).unwrap();
+        let err = acquire(&n, &store_root, &cache).unwrap_err();
+        assert!(err.to_string().contains("unavailable"));
+    }
+
+    #[test]
+    fn accepts_a_bridge_store_file_that_matches_the_recorded_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("store");
+        std::fs::create_dir_all(store_root.join("chat1")).unwrap();
+        let content = b"correct audio bytes";
+        std::fs::write(store_root.join("chat1/a.ogg"), content).unwrap();
+
+        let mut n = note("a.ogg");
+        n.file_sha256 = Sha256::digest(content).to_vec();
+
+        let cache = crate::cache::Cache::open_at(&dir.path().join("cache")).unwrap();
+        let path = acquire(&n, &store_root, &cache).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn heals_a_corrupted_cached_file_by_refetching_from_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("store");
+        std::fs::create_dir_all(store_root.join("chat1")).unwrap();
+        let good = b"the real audio bytes";
+        std::fs::write(store_root.join("chat1/a.ogg"), good).unwrap();
+
+        let cache = crate::cache::Cache::open_at(&dir.path().join("cache")).unwrap();
+        let n = note("a.ogg");
+
+        let dest = cache.audio_dir.join(format!("{}.ogg", n.msg_id));
+        std::fs::write(&dest, b"corrupted stale bytes").unwrap();
+        let sha = Sha256::digest(good);
+        cache
+            .put_audio(&n.msg_id, &n.chat_jid, &dest.to_string_lossy(), good.len() as i64, None, sha.as_slice())
+            .unwrap();
+
+        let path = acquire(&n, &store_root, &cache).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), good);
     }
 }

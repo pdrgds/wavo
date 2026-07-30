@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub struct CachedAudio {
     pub path: String,
     pub bytes: i64,
     pub duration_secs: Option<f64>,
+    pub sha256: Option<Vec<u8>>,
 }
 
 pub struct Cache {
@@ -18,6 +20,7 @@ impl Cache {
         let audio_dir = dir.join("audio");
         std::fs::create_dir_all(&audio_dir).context("creating cache audio dir")?;
         let conn = Connection::open(dir.join("cache.db"))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS audio (
@@ -64,25 +67,26 @@ impl Cache {
         Ok(self
             .conn
             .query_row(
-                "SELECT path, bytes, duration_secs FROM audio WHERE msg_id=?1 AND chat_jid=?2",
+                "SELECT path, bytes, duration_secs, sha256 FROM audio WHERE msg_id=?1 AND chat_jid=?2",
                 (msg_id, chat_jid),
                 |r| {
                     Ok(CachedAudio {
                         path: r.get(0)?,
                         bytes: r.get(1)?,
                         duration_secs: r.get(2)?,
+                        sha256: r.get(3)?,
                     })
                 },
             )
             .optional()?)
     }
 
-    pub fn put_audio(&self, msg_id: &str, chat_jid: &str, path: &str, bytes: i64, duration: Option<f64>) -> Result<()> {
+    pub fn put_audio(&self, msg_id: &str, chat_jid: &str, path: &str, bytes: i64, duration: Option<f64>, sha256: &[u8]) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO audio
-             (msg_id, chat_jid, path, bytes, duration_secs, cached_at)
-             VALUES (?1,?2,?3,?4,?5, strftime('%s','now'))",
-            (msg_id, chat_jid, path, bytes, duration),
+             (msg_id, chat_jid, path, bytes, duration_secs, sha256, cached_at)
+             VALUES (?1,?2,?3,?4,?5,?6, strftime('%s','now'))",
+            (msg_id, chat_jid, path, bytes, duration, sha256),
         )?;
         Ok(())
     }
@@ -132,9 +136,50 @@ mod tests {
     fn round_trips_audio_metadata() {
         let (_d, c) = temp_cache();
         assert_eq!(c.get_audio("m1", "j1").unwrap().is_none(), true);
-        c.put_audio("m1", "j1", "/tmp/a.ogg", 27081, Some(13.48)).unwrap();
+        c.put_audio("m1", "j1", "/tmp/a.ogg", 27081, Some(13.48), &[]).unwrap();
         let got = c.get_audio("m1", "j1").unwrap().unwrap();
         assert_eq!(got.path, "/tmp/a.ogg");
         assert_eq!(got.duration_secs, Some(13.48));
+    }
+
+    #[test]
+    fn round_trips_a_sha256_alongside_audio_metadata() {
+        let (_d, c) = temp_cache();
+        let sha = [7u8; 32];
+        c.put_audio("m1", "j1", "/tmp/a.ogg", 27081, Some(13.48), &sha).unwrap();
+        let got = c.get_audio("m1", "j1").unwrap().unwrap();
+        assert_eq!(got.sha256.as_deref(), Some(&sha[..]));
+    }
+
+    #[test]
+    fn waits_on_a_busy_database_instead_of_failing_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open_at(dir.path()).unwrap();
+
+        let blocker = Connection::open(dir.path().join("cache.db")).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let start = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            let ok = cache.put_audio("m1", "j1", "/tmp/a.ogg", 1, None, &[]).is_ok();
+            (ok, start.elapsed())
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        blocker.execute_batch("COMMIT").unwrap();
+
+        let (ok, elapsed) = handle.join().unwrap();
+        assert!(ok);
+        assert!(elapsed >= std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn configures_an_explicit_five_second_busy_timeout() {
+        let (_d, c) = temp_cache();
+        let ms: i64 = c
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ms, 5000);
     }
 }
