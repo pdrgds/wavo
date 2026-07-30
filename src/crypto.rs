@@ -116,4 +116,57 @@ mod tests {
         let blob = vec![0u8; 48];
         assert!(decrypt_media(&blob, &media_key, &[]).is_err());
     }
+
+    #[test]
+    fn rejects_a_body_tampered_with_after_the_mac_was_computed() {
+        use aes::Aes256;
+        use cbc::cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha256;
+
+        let media_key: Vec<u8> = (0u8..32).collect();
+        let keys = derive_keys(&media_key).unwrap();
+        let plaintext = b"synthetic opus payload".to_vec();
+
+        let mut body = cbc::Encryptor::<Aes256>::new_from_slices(&keys.cipher_key, &keys.iv)
+            .unwrap()
+            .encrypt_padded_vec::<Pkcs7>(&plaintext);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&keys.mac_key).unwrap();
+        mac.update(&keys.iv);
+        mac.update(&body);
+        let tag = mac.finalize().into_bytes();
+
+        body[5] ^= 0xFF;
+        let mut blob = body;
+        blob.extend_from_slice(&tag[..10]);
+
+        let err = decrypt_media(&blob, &media_key, &[]).unwrap_err();
+        assert!(err.to_string().contains("HMAC"));
+    }
+
+    #[test]
+    fn rejects_a_wrong_expected_plaintext_hash() {
+        use aes::Aes256;
+        use cbc::cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::{Digest, Sha256};
+
+        let media_key: Vec<u8> = (0u8..32).collect();
+        let keys = derive_keys(&media_key).unwrap();
+        let plaintext = b"synthetic opus payload".to_vec();
+
+        let body = cbc::Encryptor::<Aes256>::new_from_slices(&keys.cipher_key, &keys.iv)
+            .unwrap()
+            .encrypt_padded_vec::<Pkcs7>(&plaintext);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&keys.mac_key).unwrap();
+        mac.update(&keys.iv);
+        mac.update(&body);
+
+        let mut blob = body;
+        blob.extend_from_slice(&mac.finalize().into_bytes()[..10]);
+
+        let wrong_hash = Sha256::digest(b"not the plaintext").to_vec();
+        let err = decrypt_media(&blob, &media_key, &wrong_hash).unwrap_err();
+        assert!(err.to_string().contains("sha256"));
+    }
 }
