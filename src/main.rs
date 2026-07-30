@@ -110,3 +110,61 @@ fn main() -> Result<()> {
     app.refresh_preview(&cache, &args.model, &args.lang);
     tui::run(app, job_tx, res_rx, cached, cache, args.model, args.lang)
 }
+
+#[cfg(test)]
+mod e2e {
+    use std::path::Path;
+    use std::time::Instant;
+
+    const STORE: &str = "/Users/example/whatsapp-mcp/whatsapp-bridge/store";
+    const MODEL: &str = "large-v3-turbo";
+
+    #[test]
+    #[ignore]
+    fn transcribes_a_real_note_then_serves_it_from_cache() {
+        let store_path = Path::new(STORE);
+        let dirs = directories::ProjectDirs::from("", "", "wavo").unwrap();
+        let model = crate::transcribe::model_path_in(dirs.data_dir(), MODEL);
+        if !store_path.join("messages.db").exists() || !model.exists() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = crate::cache::Cache::open_at(tmp.path()).unwrap();
+
+        let store = crate::wa_store::BridgeStore::open(store_path).unwrap();
+        let notes = store.list_voice_notes(5).unwrap();
+        assert!(!notes.is_empty());
+        let note = &notes[0];
+
+        let audio = crate::media::acquire(note, store_path, &cache).unwrap();
+        assert!(audio.exists());
+        assert!(audio.starts_with(&cache.audio_dir));
+
+        let pcm = crate::transcribe::decode_to_pcm(&audio).unwrap();
+        let secs = pcm.len() as f64 / crate::transcribe::SAMPLE_RATE as f64;
+
+        let transcriber = crate::transcribe::Transcriber::load(&model, MODEL).unwrap();
+        let started = Instant::now();
+        let text = transcriber.transcribe(&pcm, "pt").unwrap();
+        let elapsed = started.elapsed();
+        assert!(!text.trim().is_empty());
+
+        cache
+            .put_transcript(&note.msg_id, &note.chat_jid, MODEL, "pt", &text, elapsed.as_millis() as i64)
+            .unwrap();
+
+        let lookup = Instant::now();
+        let hit = cache.get_transcript(&note.msg_id, &note.chat_jid, MODEL, "pt").unwrap();
+        let lookup_took = lookup.elapsed();
+        assert_eq!(hit.as_deref(), Some(text.as_str()));
+
+        assert_eq!(cache.get_transcript(&note.msg_id, &note.chat_jid, MODEL, "en").unwrap(), None);
+
+        println!("sender      : {}", note.label());
+        println!("audio       : {secs:.2}s");
+        println!("transcribed : {elapsed:?}");
+        println!("cache hit   : {lookup_took:?}");
+        println!("text        : {text}");
+    }
+}
