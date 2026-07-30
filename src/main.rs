@@ -8,7 +8,7 @@ mod wa_store;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -85,12 +85,18 @@ fn main() -> Result<()> {
 
     let cache = cache::Cache::open_at(&cache_dir)?;
     let mut cached = HashSet::new();
+    let mut durations = HashMap::new();
     for n in &notes {
         if cache
             .get_transcript(&n.msg_id, &n.chat_jid, &args.model, &args.lang)?
             .is_some()
         {
             cached.insert(n.msg_id.clone());
+        }
+        if let Some(a) = cache.get_audio(&n.msg_id, &n.chat_jid)? {
+            if let Some(d) = a.duration_secs {
+                durations.insert(n.msg_id.clone(), d);
+            }
         }
     }
 
@@ -108,7 +114,7 @@ fn main() -> Result<()> {
 
     let mut app = tui::App::new(notes);
     app.refresh_preview(&cache, &args.model, &args.lang);
-    tui::run(app, job_tx, res_rx, cached, cache, args.model, args.lang)
+    tui::run(app, job_tx, res_rx, cached, durations, cache, args.model, args.lang)
 }
 
 #[cfg(test)]

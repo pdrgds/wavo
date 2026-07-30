@@ -9,7 +9,7 @@ use ratatui::text::Text;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -26,7 +26,9 @@ pub struct App {
     pub filter: String,
     pub filtering: bool,
     pub preview: Option<String>,
-    pub status: Status,
+    pub in_flight: HashSet<String>,
+    pub failed: HashMap<String, String>,
+    pub fatal: Option<String>,
     pub should_quit: bool,
 }
 
@@ -38,7 +40,9 @@ impl App {
             filter: String::new(),
             filtering: false,
             preview: None,
-            status: Status::Idle,
+            in_flight: HashSet::new(),
+            failed: HashMap::new(),
+            fatal: None,
             should_quit: false,
         }
     }
@@ -67,25 +71,52 @@ impl App {
     }
 
     pub fn refresh_preview(&mut self, cache: &crate::cache::Cache, model: &str, language: &str) {
-        self.status = Status::Idle;
         self.preview = self
             .current()
             .and_then(|n| cache.get_transcript(&n.msg_id, &n.chat_jid, model, language).ok())
             .flatten();
     }
 
-    pub fn rows(&self, cached: &std::collections::HashSet<String>) -> Vec<String> {
+    pub fn display_status(&self) -> Status {
+        if let Some(e) = &self.fatal {
+            return Status::Failed(e.clone());
+        }
+        if let Some(n) = self.current() {
+            if self.in_flight.contains(&n.msg_id) {
+                return Status::Working;
+            }
+            if let Some(e) = self.failed.get(&n.msg_id) {
+                return Status::Failed(e.clone());
+            }
+        }
+        Status::Idle
+    }
+
+    pub fn should_dispatch(&self, note: &VoiceNote, force: bool) -> bool {
+        force || !self.in_flight.contains(&note.msg_id)
+    }
+
+    pub fn rows(&self, cached: &HashSet<String>, durations: &HashMap<String, f64>) -> Vec<String> {
         self.visible()
             .iter()
             .map(|n| {
                 let when = chrono::DateTime::from_timestamp(n.timestamp, 0)
                     .map(|d| d.format("%d %b %H:%M").to_string())
                     .unwrap_or_else(|| "-".into());
-                let dur = format!(
-                    "~{}",
-                    crate::model::format_duration(crate::model::estimate_duration_secs(n.file_length))
-                );
-                let mark = if cached.contains(&n.msg_id) { "✓" } else { " " };
+                let dur = match durations.get(&n.msg_id) {
+                    Some(secs) => crate::model::format_duration(*secs),
+                    None => format!(
+                        "~{}",
+                        crate::model::format_duration(crate::model::estimate_duration_secs(n.file_length))
+                    ),
+                };
+                let mark = if self.failed.contains_key(&n.msg_id) {
+                    "⚠"
+                } else if cached.contains(&n.msg_id) {
+                    "✓"
+                } else {
+                    " "
+                };
                 format!("{:<16} {:<28} {:>6} {}", when, n.label(), dur, mark)
             })
             .collect()
@@ -97,25 +128,33 @@ pub enum Job {
 }
 
 pub enum WorkerMsg {
-    Done { msg_id: String, text: String },
+    Done { msg_id: String, text: String, duration_secs: f64 },
     Failed { msg_id: String, error: String },
 }
 
 impl App {
     pub fn apply(&mut self, msg: WorkerMsg) {
         match msg {
-            WorkerMsg::Done { text, .. } => {
-                self.preview = Some(text);
-                self.status = Status::Idle;
+            WorkerMsg::Done { msg_id, text, .. } => {
+                self.in_flight.remove(&msg_id);
+                self.failed.remove(&msg_id);
+                if self.current().map(|n| n.msg_id) == Some(msg_id) {
+                    self.preview = Some(text);
+                }
             }
-            WorkerMsg::Failed { error, .. } => {
-                self.status = Status::Failed(error);
+            WorkerMsg::Failed { msg_id, error } => {
+                if msg_id.is_empty() {
+                    self.fatal = Some(error);
+                    return;
+                }
+                self.in_flight.remove(&msg_id);
+                self.failed.insert(msg_id, error);
             }
         }
     }
 }
 
-pub fn draw(f: &mut Frame, app: &App, cached: &std::collections::HashSet<String>) {
+pub fn draw(f: &mut Frame, app: &App, cached: &HashSet<String>, durations: &HashMap<String, f64>) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
@@ -126,7 +165,7 @@ pub fn draw(f: &mut Frame, app: &App, cached: &std::collections::HashSet<String>
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(outer[0]);
 
-    let items: Vec<ListItem> = app.rows(cached).into_iter().map(ListItem::new).collect();
+    let items: Vec<ListItem> = app.rows(cached, durations).into_iter().map(ListItem::new).collect();
     let mut state = ListState::default();
     state.select(Some(app.selected));
     let list = List::new(items)
@@ -141,9 +180,9 @@ pub fn draw(f: &mut Frame, app: &App, cached: &std::collections::HashSet<String>
         .current()
         .map(|n| format!(" {} ", n.label()))
         .unwrap_or_else(|| " — ".into());
-    let body = match &app.status {
+    let body = match app.display_status() {
         Status::Working => "transcribing…".to_string(),
-        Status::Failed(e) => e.clone(),
+        Status::Failed(e) => e,
         Status::Idle => app
             .preview
             .clone()
@@ -192,10 +231,14 @@ pub fn spawn_worker(
         for job in jobs {
             let Job::Transcribe { note, force } = job;
             let msg_id = note.msg_id.clone();
-            let result = (|| -> Result<String> {
+            let result = (|| -> Result<(String, f64)> {
                 if !force {
                     if let Some(t) = cache.get_transcript(&note.msg_id, &note.chat_jid, &model, &language)? {
-                        return Ok(t);
+                        let secs = cache
+                            .get_audio(&note.msg_id, &note.chat_jid)?
+                            .and_then(|a| a.duration_secs)
+                            .unwrap_or_else(|| crate::model::estimate_duration_secs(note.file_length));
+                        return Ok((t, secs));
                     }
                 }
                 let path = crate::media::acquire(&note, &store_root, &cache)?;
@@ -209,11 +252,11 @@ pub fn spawn_worker(
                     audio_bytes.len() as i64, Some(secs), sha.as_slice())?;
                 cache.put_transcript(&note.msg_id, &note.chat_jid, &model, &language,
                     &text, started.elapsed().as_millis() as i64)?;
-                Ok(text)
+                Ok((text, secs))
             })();
 
             let _ = match result {
-                Ok(text) => out.send(WorkerMsg::Done { msg_id, text }),
+                Ok((text, duration_secs)) => out.send(WorkerMsg::Done { msg_id, text, duration_secs }),
                 Err(e) => out.send(WorkerMsg::Failed { msg_id, error: e.to_string() }),
             };
         }
@@ -225,6 +268,7 @@ pub fn run(
     jobs: Sender<Job>,
     results: Receiver<WorkerMsg>,
     mut cached: HashSet<String>,
+    mut durations: HashMap<String, f64>,
     cache: Cache,
     model: String,
     language: String,
@@ -232,11 +276,12 @@ pub fn run(
     let mut terminal = ratatui::init();
     let outcome = (|| -> Result<()> {
         loop {
-            terminal.draw(|f| draw(f, &app, &cached))?;
+            terminal.draw(|f| draw(f, &app, &cached, &durations))?;
 
             while let Ok(msg) = results.try_recv() {
-                if let WorkerMsg::Done { msg_id, .. } = &msg {
+                if let WorkerMsg::Done { msg_id, duration_secs, .. } = &msg {
                     cached.insert(msg_id.clone());
+                    durations.insert(msg_id.clone(), *duration_secs);
                 }
                 app.apply(msg);
             }
@@ -281,9 +326,12 @@ pub fn run(
                 KeyCode::Enter | KeyCode::Char('r') => {
                     if let Some(note) = app.current() {
                         let force = key.code == KeyCode::Char('r');
-                        app.status = Status::Working;
-                        app.preview = None;
-                        let _ = jobs.send(Job::Transcribe { note, force });
+                        if app.should_dispatch(&note, force) {
+                            app.in_flight.insert(note.msg_id.clone());
+                            app.failed.remove(&note.msg_id);
+                            app.preview = None;
+                            let _ = jobs.send(Job::Transcribe { note, force });
+                        }
                     }
                 }
                 _ => {}
@@ -363,7 +411,7 @@ mod tests {
     #[test]
     fn renders_rows_with_name_and_duration() {
         let app = app_with(2);
-        let rows = app.rows(&std::collections::HashSet::new());
+        let rows = app.rows(&HashSet::new(), &HashMap::new());
         assert_eq!(rows.len(), 2);
         assert!(rows[0].contains("Person 0"));
         assert!(rows[0].contains("~0:01"));
@@ -372,11 +420,31 @@ mod tests {
     #[test]
     fn marks_rows_that_have_a_cached_transcript() {
         let app = app_with(2);
-        let mut cached = std::collections::HashSet::new();
+        let mut cached = HashSet::new();
         cached.insert("m0".to_string());
-        let rows = app.rows(&cached);
+        let rows = app.rows(&cached, &HashMap::new());
         assert!(rows[0].contains('✓'));
         assert!(!rows[1].contains('✓'));
+    }
+
+    #[test]
+    fn shows_exact_duration_without_a_tilde_when_known() {
+        let app = app_with(2);
+        let mut durations = HashMap::new();
+        durations.insert("m0".to_string(), 7.0);
+        let rows = app.rows(&HashSet::new(), &durations);
+        assert!(rows[0].contains("0:07"));
+        assert!(!rows[0].contains("~0:07"));
+        assert!(rows[1].contains("~0:01"));
+    }
+
+    #[test]
+    fn marks_rows_whose_media_acquisition_failed() {
+        let mut app = app_with(2);
+        app.failed.insert("m0".to_string(), "audio unavailable".into());
+        let rows = app.rows(&HashSet::new(), &HashMap::new());
+        assert!(rows[0].contains('⚠'));
+        assert!(!rows[1].contains('⚠'));
     }
 
     #[test]
@@ -385,9 +453,10 @@ mod tests {
         app.apply(WorkerMsg::Done {
             msg_id: "m0".into(),
             text: "olá".into(),
+            duration_secs: 1.0,
         });
         assert_eq!(app.preview.as_deref(), Some("olá"));
-        assert!(matches!(app.status, Status::Idle));
+        assert!(matches!(app.display_status(), Status::Idle));
     }
 
     #[test]
@@ -397,7 +466,55 @@ mod tests {
             msg_id: "m0".into(),
             error: "media unavailable".into(),
         });
-        assert!(matches!(app.status, Status::Failed(_)));
+        assert!(matches!(app.display_status(), Status::Failed(_)));
+    }
+
+    #[test]
+    fn ignores_a_result_for_a_note_that_is_no_longer_selected() {
+        let mut app = app_with(3);
+        app.select_next();
+        app.preview = Some("current preview".into());
+        app.apply(WorkerMsg::Done {
+            msg_id: "m0".into(),
+            text: "stale".into(),
+            duration_secs: 1.0,
+        });
+        assert_eq!(app.preview.as_deref(), Some("current preview"));
+    }
+
+    #[test]
+    fn a_worker_startup_failure_is_terminal_and_survives_cursor_movement() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::cache::Cache::open_at(dir.path()).unwrap();
+
+        let mut app = app_with(2);
+        app.apply(WorkerMsg::Failed {
+            msg_id: String::new(),
+            error: "model load failed".into(),
+        });
+        app.select_next();
+        app.refresh_preview(&cache, "turbo", "pt");
+        assert!(matches!(app.display_status(), Status::Failed(_)));
+    }
+
+    #[test]
+    fn shows_working_status_for_an_in_flight_note_even_after_navigating_away_and_back() {
+        let mut app = app_with(3);
+        app.in_flight.insert("m0".into());
+        app.select_next();
+        assert!(matches!(app.display_status(), Status::Idle));
+        app.select_prev();
+        assert!(matches!(app.display_status(), Status::Working));
+    }
+
+    #[test]
+    fn does_not_dispatch_a_second_job_for_a_note_already_in_flight() {
+        let mut app = app_with(1);
+        let note = app.current().unwrap();
+        assert!(app.should_dispatch(&note, false));
+        app.in_flight.insert(note.msg_id.clone());
+        assert!(!app.should_dispatch(&note, false));
+        assert!(app.should_dispatch(&note, true));
     }
 
     #[test]
