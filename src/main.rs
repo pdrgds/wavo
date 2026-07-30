@@ -6,6 +6,107 @@ mod transcribe;
 mod tui;
 mod wa_store;
 
-fn main() {
-    println!("wavo");
+use anyhow::{Context, Result};
+use clap::Parser;
+use std::collections::HashSet;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
+
+#[derive(Parser)]
+#[command(name = "wavo", about = "Browse and transcribe WhatsApp voice notes")]
+struct Args {
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+
+    #[arg(long, default_value = "pt")]
+    lang: String,
+
+    #[arg(long, default_value = "large-v3-turbo")]
+    model: String,
+
+    #[arg(long)]
+    from: Option<String>,
+
+    #[arg(
+        long,
+        default_value = "/Users/example/whatsapp-mcp/whatsapp-bridge/store"
+    )]
+    store: PathBuf,
+}
+
+fn ensure_model(dir: &std::path::Path, model: &str) -> Result<PathBuf> {
+    let path = transcribe::model_path_in(dir, model);
+    if path.exists() {
+        return Ok(path);
+    }
+    println!("Model {model} is not present.");
+    println!("  download: {}", transcribe::model_url(model));
+    println!("  destination: {}", path.display());
+    println!("  size: roughly 1.6 GB");
+    print!("Download now? [y/N] ");
+    std::io::stdout().flush()?;
+
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        anyhow::bail!("model required; aborting");
+    }
+    println!("Downloading…");
+    transcribe::download_model(model, &path)?;
+    println!("Done.");
+    Ok(path)
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+
+    let store = wa_store::BridgeStore::open(&args.store)
+        .context("opening the whatsapp-bridge store")?;
+    let mut notes = store.list_voice_notes(args.limit)?;
+    if let Some(f) = &args.from {
+        let f = f.to_lowercase();
+        notes.retain(|n| n.label().to_lowercase().contains(&f));
+    }
+    if notes.is_empty() {
+        println!("No received voice notes found.");
+        return Ok(());
+    }
+
+    let dirs = directories::ProjectDirs::from("", "", "wavo")
+        .context("resolving the cache directory")?;
+    let cache_dir = dirs.data_dir().to_path_buf();
+    std::fs::create_dir_all(&cache_dir)?;
+
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("wavo needs an interactive terminal");
+    }
+    let model_file = ensure_model(&cache_dir, &args.model)?;
+
+    let cache = cache::Cache::open_at(&cache_dir)?;
+    let mut cached = HashSet::new();
+    for n in &notes {
+        if cache
+            .get_transcript(&n.msg_id, &n.chat_jid, &args.model, &args.lang)?
+            .is_some()
+        {
+            cached.insert(n.msg_id.clone());
+        }
+    }
+
+    let (job_tx, job_rx) = mpsc::channel();
+    let (res_tx, res_rx) = mpsc::channel();
+    tui::spawn_worker(
+        job_rx,
+        res_tx,
+        args.store.clone(),
+        cache_dir.clone(),
+        model_file,
+        args.model.clone(),
+        args.lang.clone(),
+    );
+
+    let mut app = tui::App::new(notes);
+    app.refresh_preview(&cache, &args.model, &args.lang);
+    tui::run(app, job_tx, res_rx, cached, cache, args.model, args.lang)
 }
