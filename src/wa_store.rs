@@ -36,6 +36,64 @@ impl BridgeStore {
         Ok(store)
     }
 
+    pub fn list_voice_notes(&self, limit: usize) -> Result<Vec<crate::model::VoiceNote>> {
+        let mut stmt = self.messages.prepare(
+            "SELECT m.id, m.chat_jid, m.sender, m.timestamp, m.filename, m.file_length,
+                    m.url, m.media_key, m.file_sha256, m.file_enc_sha256, c.name
+             FROM messages m
+             LEFT JOIN chats c ON c.jid = m.chat_jid
+             WHERE m.media_type = 'audio' AND m.is_from_me = 0
+             ORDER BY m.timestamp DESC
+             LIMIT ?1",
+        )?;
+
+        let rows = stmt.query_map([limit as i64], |row| {
+            let chat_jid: String = row.get(1)?;
+            let sender: String = row.get(2)?;
+            let ts: String = row.get(3)?;
+            let chat_name: Option<String> = row.get(10)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                chat_jid,
+                sender,
+                ts,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Vec<u8>>(7)?,
+                row.get::<_, Vec<u8>>(8)?,
+                row.get::<_, Vec<u8>>(9)?,
+                chat_name,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (msg_id, chat_jid, sender, ts, filename, file_length, url, media_key, file_sha256, file_enc_sha256, chat_name) = row?;
+            let is_group = chat_jid.ends_with("@g.us");
+            let resolved = resolve_name(&self.contacts, &sender);
+            let display_name = resolved
+                .or_else(|| if is_group { None } else { chat_name.clone() })
+                .unwrap_or_else(|| sender.clone());
+
+            out.push(crate::model::VoiceNote {
+                msg_id,
+                chat_jid,
+                sender,
+                timestamp: parse_timestamp(&ts),
+                filename,
+                file_length,
+                url,
+                media_key,
+                file_sha256,
+                file_enc_sha256,
+                display_name,
+                group_name: if is_group { chat_name } else { None },
+            });
+        }
+        Ok(out)
+    }
+
     fn check_schema(&self) -> Result<()> {
         self.messages
             .prepare("SELECT id, chat_jid, sender, timestamp, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, is_from_me FROM messages LIMIT 0")
@@ -48,6 +106,12 @@ impl BridgeStore {
             .context("whatsmeow_lid_map schema changed")?;
         Ok(())
     }
+}
+
+fn parse_timestamp(raw: &str) -> i64 {
+    chrono::DateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%:z")
+        .map(|d| d.timestamp())
+        .unwrap_or(0)
 }
 
 fn lookup_contact(conn: &Connection, jid: &str) -> Option<String> {
@@ -166,5 +230,23 @@ mod tests {
             resolve_name(&fixture(), "5521970000005@lid"),
             Some("Bruno".into())
         );
+    }
+
+    #[test]
+    fn lists_the_real_store_when_present() {
+        let root = std::path::Path::new(
+            "/Users/example/whatsapp-mcp/whatsapp-bridge/store",
+        );
+        if !root.join("messages.db").exists() {
+            return;
+        }
+        let store = BridgeStore::open(root).unwrap();
+        let notes = store.list_voice_notes(10).unwrap();
+        assert!(!notes.is_empty());
+        for n in &notes {
+            assert!(!n.msg_id.is_empty());
+            assert!(!n.display_name.is_empty());
+            assert!(!n.media_key.is_empty());
+        }
     }
 }
