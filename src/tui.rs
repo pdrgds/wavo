@@ -65,6 +65,14 @@ impl App {
         self.visible().get(self.selected).map(|n| (*n).clone())
     }
 
+    pub fn refresh_preview(&mut self, cache: &crate::cache::Cache, model: &str, language: &str) {
+        self.status = Status::Idle;
+        self.preview = self
+            .current()
+            .and_then(|n| cache.get_transcript(&n.msg_id, &n.chat_jid, model, language).ok())
+            .flatten();
+    }
+
     pub fn rows(&self, cached: &std::collections::HashSet<String>) -> Vec<String> {
         self.visible()
             .iter()
@@ -214,6 +222,9 @@ pub fn run(
     jobs: Sender<Job>,
     results: Receiver<WorkerMsg>,
     mut cached: HashSet<String>,
+    cache: Cache,
+    model: String,
+    language: String,
 ) -> Result<()> {
     let mut terminal = ratatui::init();
     let outcome = (|| -> Result<()> {
@@ -242,13 +253,20 @@ pub fn run(
                     KeyCode::Char(c) => { app.filter.push(c); app.selected = 0; }
                     _ => {}
                 }
+                app.refresh_preview(&cache, &model, &language);
                 continue;
             }
 
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => break,
-                KeyCode::Down | KeyCode::Char('j') => { app.select_next(); app.preview = None; app.status = Status::Idle; }
-                KeyCode::Up | KeyCode::Char('k') => { app.select_prev(); app.preview = None; app.status = Status::Idle; }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.select_next();
+                    app.refresh_preview(&cache, &model, &language);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.select_prev();
+                    app.refresh_preview(&cache, &model, &language);
+                }
                 KeyCode::Char('/') => { app.filtering = true; app.filter.clear(); }
                 KeyCode::Char('y') => {
                     if let Some(text) = app.preview.clone() {
@@ -377,5 +395,26 @@ mod tests {
             error: "media unavailable".into(),
         });
         assert!(matches!(app.status, Status::Failed(_)));
+    }
+
+    #[test]
+    fn shows_a_cached_transcript_on_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::cache::Cache::open_at(dir.path()).unwrap();
+        cache.put_transcript("m1", "c", "turbo", "pt", "texto", 1).unwrap();
+
+        let mut app = app_with(2);
+        app.select_next();
+        app.refresh_preview(&cache, "turbo", "pt");
+        assert_eq!(app.preview.as_deref(), Some("texto"));
+    }
+
+    #[test]
+    fn shows_no_preview_when_nothing_is_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::cache::Cache::open_at(dir.path()).unwrap();
+        let mut app = app_with(2);
+        app.refresh_preview(&cache, "turbo", "pt");
+        assert_eq!(app.preview, None);
     }
 }
