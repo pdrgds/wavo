@@ -141,6 +141,8 @@ ffmpeg is therefore a runtime dependency. This is a deliberate trade: the crypto
 
 The whisper model is loaded once per session and kept resident, so only the first transcription pays the load cost.
 
+whisper-rs must be declared with `features = ["metal"]`. Its default feature set is empty, so omitting this silently falls back to CPU/BLAS and forfeits the entire performance goal. Measured on an M1 Pro: 2.07s for a 13.5s note with Metal, versus 13.5s on CPU.
+
 ### Cache
 
 SQLite in WAL mode at `~/.local/share/wavo/cache.db`:
