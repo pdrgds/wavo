@@ -21,8 +21,12 @@ WhatsApp expires the media off its servers.
 wavo                  # 50 most recent received voice notes
 wavo --limit 200
 wavo --lang auto      # default: pt
-wavo --from "Bruno"
+wavo --from "Ana"
+wavo --store /path/to/whatsapp-bridge/store
 ```
+
+By default `wavo` looks for the bridge store at
+`~/whatsapp-mcp/whatsapp-bridge/store`; override it with `--store`.
 
 ## Keys
 
@@ -34,3 +38,18 @@ wavo --from "Bruno"
 | `/` | Filter by sender |
 | `y` | Copy transcript |
 | `q` | Quit |
+
+## Building from source
+
+```bash
+git clone https://github.com/pdrgds/wavo
+cd wavo
+cargo build --release
+```
+
+The binary is written to `target/release/wavo`. The first build compiles
+whisper.cpp (with Metal) and takes a couple of minutes.
+
+## License
+
+[MIT](LICENSE)

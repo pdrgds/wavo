@@ -28,14 +28,17 @@ struct Args {
     #[arg(long)]
     from: Option<String>,
 
-    #[arg(
-        long,
-        default_value = "/Users/example/whatsapp-mcp/whatsapp-bridge/store"
-    )]
-    store: PathBuf,
+    #[arg(long)]
+    store: Option<PathBuf>,
 }
 
 const FILTER_SEARCH_DEPTH: usize = 2000;
+
+fn default_store_path() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|d| d.home_dir().join("whatsapp-mcp/whatsapp-bridge/store"))
+        .unwrap_or_else(|| PathBuf::from("whatsapp-mcp/whatsapp-bridge/store"))
+}
 
 fn ensure_model(dir: &std::path::Path, model: &str) -> Result<PathBuf> {
     let path = transcribe::model_path_in(dir, model);
@@ -65,7 +68,8 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    let store = wa_store::BridgeStore::open(&args.store)
+    let store_path = args.store.clone().unwrap_or_else(default_store_path);
+    let store = wa_store::BridgeStore::open(&store_path)
         .context("opening the whatsapp-bridge store")?;
     let pool = if args.from.is_some() {
         args.limit.max(FILTER_SEARCH_DEPTH)
@@ -115,7 +119,7 @@ fn main() -> Result<()> {
     tui::spawn_worker(
         job_rx,
         res_tx,
-        args.store.clone(),
+        store_path.clone(),
         cache_dir.clone(),
         model_file,
         args.model.clone(),

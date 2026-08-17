@@ -2,6 +2,12 @@
 name = "wavo"
 version = "0.1.0"
 edition = "2021"
+description = "Browse and transcribe WhatsApp voice notes from your terminal"
+license = "MIT"
+repository = "https://github.com/pdrgds/wavo"
+readme = "README.md"
+keywords = ["whatsapp", "transcription", "whisper", "tui", "cli"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1.0"
