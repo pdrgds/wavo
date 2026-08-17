@@ -7,6 +7,8 @@ transcribes any of them on demand with whisper.cpp running on Metal. Transcripts
 and decrypted audio are cached permanently, so a note stays readable long after
 WhatsApp expires the media off its servers.
 
+![wavo browsing and transcribing voice notes](docs/screenshot.png)
+
 ## Requirements
 
 - The [whatsapp-mcp](https://github.com/verygoodplugins/whatsapp-mcp) Go bridge,
