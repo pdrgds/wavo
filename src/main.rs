@@ -32,8 +32,6 @@ struct Args {
     store: Option<PathBuf>,
 }
 
-const FILTER_SEARCH_DEPTH: usize = 2000;
-
 fn default_store_path() -> PathBuf {
     directories::BaseDirs::new()
         .map(|d| d.home_dir().join("whatsapp-mcp/whatsapp-bridge/store"))
@@ -71,17 +69,7 @@ fn main() -> Result<()> {
     let store_path = args.store.clone().unwrap_or_else(default_store_path);
     let store = wa_store::BridgeStore::open(&store_path)
         .context("opening the whatsapp-bridge store")?;
-    let pool = if args.from.is_some() {
-        args.limit.max(FILTER_SEARCH_DEPTH)
-    } else {
-        args.limit
-    };
-    let mut notes = store.list_voice_notes(pool)?;
-    if let Some(f) = &args.from {
-        let f = f.to_lowercase();
-        notes.retain(|n| n.label().to_lowercase().contains(&f));
-        notes.truncate(args.limit);
-    }
+    let notes = store.load_notes(args.from.as_deref(), args.limit)?;
     if notes.is_empty() {
         println!("No received voice notes found.");
         return Ok(());
@@ -126,9 +114,14 @@ fn main() -> Result<()> {
         args.lang.clone(),
     );
 
+    let source = wa_store::NoteSource {
+        store,
+        from: args.from,
+        limit: args.limit,
+    };
     let mut app = tui::App::new(notes);
     app.refresh_preview(&cache, &args.model, &args.lang);
-    tui::run(app, job_tx, res_rx, cached, durations, cache, args.model, args.lang)
+    tui::run(app, job_tx, res_rx, cached, durations, cache, args.model, args.lang, source)
 }
 
 #[cfg(test)]

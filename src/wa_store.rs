@@ -3,6 +3,8 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub const FILTER_SEARCH_DEPTH: usize = 2000;
+
 #[derive(Debug)]
 pub struct BridgeStore {
     pub root: PathBuf,
@@ -94,6 +96,21 @@ impl BridgeStore {
         Ok(out)
     }
 
+    pub fn load_notes(&self, from: Option<&str>, limit: usize) -> Result<Vec<crate::model::VoiceNote>> {
+        let pool = if from.is_some() {
+            limit.max(FILTER_SEARCH_DEPTH)
+        } else {
+            limit
+        };
+        let mut notes = self.list_voice_notes(pool)?;
+        if let Some(f) = from {
+            let f = f.to_lowercase();
+            notes.retain(|n| n.label().to_lowercase().contains(&f));
+            notes.truncate(limit);
+        }
+        Ok(notes)
+    }
+
     fn check_schema(&self) -> Result<()> {
         self.messages
             .prepare("SELECT id, chat_jid, sender, timestamp, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, is_from_me FROM messages LIMIT 0")
@@ -105,6 +122,22 @@ impl BridgeStore {
             .prepare("SELECT lid, pn FROM whatsmeow_lid_map LIMIT 0")
             .context("whatsmeow_lid_map schema changed")?;
         Ok(())
+    }
+}
+
+pub struct NoteSource {
+    pub store: BridgeStore,
+    pub from: Option<String>,
+    pub limit: usize,
+}
+
+impl NoteSource {
+    pub fn load(&self) -> Result<Vec<crate::model::VoiceNote>> {
+        self.store.load_notes(self.from.as_deref(), self.limit)
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.store.root.join("messages.db")
     }
 }
 
@@ -237,6 +270,50 @@ mod tests {
         let notes = store.list_voice_notes(10).unwrap();
         assert_eq!(notes.len(), 2);
         assert!(notes.iter().any(|n| n.msg_id == "m2" && n.filename.is_empty()));
+    }
+
+    #[test]
+    fn load_notes_returns_the_most_recent_first_within_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        write_store_fixture(dir.path());
+        let store = BridgeStore::open(dir.path()).unwrap();
+
+        assert_eq!(store.load_notes(None, 10).unwrap().len(), 2);
+        let one = store.load_notes(None, 1).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].msg_id, "m2");
+    }
+
+    #[test]
+    fn load_notes_with_a_from_filter_keeps_matching_senders_and_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        write_store_fixture(dir.path());
+        let store = BridgeStore::open(dir.path()).unwrap();
+
+        assert_eq!(store.load_notes(Some("Some Chat"), 10).unwrap().len(), 2);
+        assert_eq!(store.load_notes(Some("Some Chat"), 1).unwrap().len(), 1);
+        assert!(store.load_notes(Some("nobody"), 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_notes_sees_rows_committed_after_the_store_was_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        write_store_fixture(dir.path());
+        let store = BridgeStore::open(dir.path()).unwrap();
+        assert_eq!(store.load_notes(None, 100).unwrap().len(), 2);
+
+        let writer = Connection::open(dir.path().join("messages.db")).unwrap();
+        writer
+            .execute(
+                "INSERT INTO messages (id, chat_jid, media_type, timestamp, is_from_me) VALUES (?1,?2,?3,?4,?5)",
+                rusqlite::params!["m3", "c1@s.whatsapp.net", "audio", "2026-01-01 10:10:00+00:00", 0i64],
+            )
+            .unwrap();
+        drop(writer);
+
+        let after = store.load_notes(None, 100).unwrap();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].msg_id, "m3");
     }
 
     fn fixture() -> Connection {

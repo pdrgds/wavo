@@ -7,6 +7,9 @@ transcribes any of them on demand with whisper.cpp running on Metal. Transcripts
 and decrypted audio are cached permanently, so a note stays readable long after
 WhatsApp expires the media off its servers.
 
+The list updates on its own as new voice notes land in the bridge store; press
+`R` to refresh on demand.
+
 ![wavo browsing and transcribing voice notes](docs/screenshot.png)
 
 ## Requirements
@@ -39,6 +42,7 @@ By default `wavo` looks for the bridge store at
 | `r` | Re-transcribe |
 | `/` | Filter by sender |
 | `y` | Copy transcript |
+| `R` | Refresh the list |
 | `q` | Quit |
 
 ## Building from source

@@ -1,8 +1,10 @@
 use crate::cache::Cache;
 use crate::model::VoiceNote;
 use crate::transcribe::Transcriber;
+use crate::wa_store::NoteSource;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Text;
@@ -11,8 +13,10 @@ use ratatui::Frame;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+
+const REFRESH_DEBOUNCE: Duration = Duration::from_millis(400);
 
 pub enum Status {
     Idle,
@@ -68,6 +72,14 @@ impl App {
 
     pub fn current(&self) -> Option<VoiceNote> {
         self.visible().get(self.selected).map(|n| (*n).clone())
+    }
+
+    pub fn reload(&mut self, notes: Vec<VoiceNote>, keep_selected: Option<String>) {
+        self.notes = notes;
+        let restored =
+            keep_selected.and_then(|id| self.visible().iter().position(|n| n.msg_id == id));
+        let len = self.visible().len();
+        self.selected = restored.unwrap_or_else(|| self.selected.min(len.saturating_sub(1)));
     }
 
     pub fn refresh_preview(&mut self, cache: &crate::cache::Cache, model: &str, language: &str) {
@@ -198,7 +210,7 @@ pub fn draw(f: &mut Frame, app: &App, cached: &HashSet<String>, durations: &Hash
     let help = if app.filtering {
         format!("filter: {}", app.filter)
     } else {
-        "↑↓ move   ⏎ transcribe   / filter   y copy   r re-transcribe   q quit".into()
+        "↑↓ move   ⏎ transcribe   / filter   y copy   r re-transcribe   R refresh   q quit".into()
     };
     f.render_widget(Paragraph::new(help), outer[1]);
 }
@@ -263,6 +275,57 @@ pub fn spawn_worker(
     });
 }
 
+fn start_watcher(path: PathBuf, tx: Sender<()>) -> Option<RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.is_ok() {
+            let _ = tx.send(());
+        }
+    })
+    .ok()?;
+    watcher.watch(&path, RecursiveMode::NonRecursive).ok()?;
+    Some(watcher)
+}
+
+fn reload(
+    app: &mut App,
+    source: &NoteSource,
+    cached: &mut HashSet<String>,
+    durations: &mut HashMap<String, f64>,
+    cache: &Cache,
+    model: &str,
+    language: &str,
+) {
+    let notes = match source.load() {
+        Ok(n) => n,
+        Err(_) => return,
+    };
+    let keep = app.current().map(|n| n.msg_id);
+    let known: HashSet<String> = app.notes.iter().map(|n| n.msg_id.clone()).collect();
+    for n in &notes {
+        if known.contains(&n.msg_id) {
+            continue;
+        }
+        if cache
+            .get_transcript(&n.msg_id, &n.chat_jid, model, language)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            cached.insert(n.msg_id.clone());
+        }
+        if let Some(d) = cache
+            .get_audio(&n.msg_id, &n.chat_jid)
+            .ok()
+            .flatten()
+            .and_then(|a| a.duration_secs)
+        {
+            durations.insert(n.msg_id.clone(), d);
+        }
+    }
+    app.reload(notes, keep);
+    app.refresh_preview(cache, model, language);
+}
+
 pub fn run(
     mut app: App,
     jobs: Sender<Job>,
@@ -272,7 +335,12 @@ pub fn run(
     cache: Cache,
     model: String,
     language: String,
+    source: NoteSource,
 ) -> Result<()> {
+    let (watch_tx, watch_rx) = channel::<()>();
+    let _watcher = start_watcher(source.db_path(), watch_tx);
+    let mut dirty_since: Option<Instant> = None;
+
     let mut terminal = ratatui::init();
     let outcome = (|| -> Result<()> {
         loop {
@@ -284,6 +352,14 @@ pub fn run(
                     durations.insert(msg_id.clone(), *duration_secs);
                 }
                 app.apply(msg);
+            }
+
+            if watch_rx.try_iter().count() > 0 {
+                dirty_since = Some(Instant::now());
+            }
+            if dirty_since.is_some_and(|t| t.elapsed() >= REFRESH_DEBOUNCE) {
+                reload(&mut app, &source, &mut cached, &mut durations, &cache, &model, &language);
+                dirty_since = None;
             }
 
             if !event::poll(Duration::from_millis(100))? {
@@ -316,6 +392,10 @@ pub fn run(
                     app.refresh_preview(&cache, &model, &language);
                 }
                 KeyCode::Char('/') => { app.filtering = true; app.filter.clear(); }
+                KeyCode::Char('R') => {
+                    reload(&mut app, &source, &mut cached, &mut durations, &cache, &model, &language);
+                    dirty_since = None;
+                }
                 KeyCode::Char('y') => {
                     if let Some(text) = app.preview.clone() {
                         if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -536,5 +616,86 @@ mod tests {
         let mut app = app_with(2);
         app.refresh_preview(&cache, "turbo", "pt");
         assert_eq!(app.preview, None);
+    }
+
+    fn note(id: &str, name: &str) -> crate::model::VoiceNote {
+        crate::model::VoiceNote {
+            msg_id: id.into(),
+            chat_jid: "c".into(),
+            sender: "s".into(),
+            timestamp: 0,
+            filename: "f.ogg".into(),
+            file_length: 2250,
+            url: String::new(),
+            media_key: vec![],
+            file_sha256: vec![],
+            file_enc_sha256: vec![],
+            display_name: name.into(),
+            group_name: None,
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn the_watcher_signals_when_the_watched_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.db");
+        std::fs::write(&path, b"seed").unwrap();
+
+        let (tx, rx) = channel();
+        let _watcher = super::start_watcher(path.clone(), tx).expect("watcher starts");
+
+        std::fs::write(&path, b"changed").unwrap();
+
+        let signal = rx.recv_timeout(Duration::from_secs(5));
+        assert!(signal.is_ok(), "expected a change signal within 5s");
+    }
+
+    #[test]
+    fn reload_keeps_the_cursor_on_the_same_note_when_new_notes_prepend() {
+        let mut app = app_with(2);
+        app.select_next();
+        assert_eq!(app.current().unwrap().msg_id, "m1");
+
+        app.reload(
+            vec![note("new0", "Fresh"), note("m0", "Person 0"), note("m1", "Person 1")],
+            Some("m1".into()),
+        );
+
+        assert_eq!(app.notes.len(), 3);
+        assert_eq!(app.selected, 2);
+        assert_eq!(app.current().unwrap().msg_id, "m1");
+    }
+
+    #[test]
+    fn reload_clamps_the_selection_when_the_selected_note_disappears() {
+        let mut app = app_with(3);
+        app.select_next();
+        app.select_next();
+        assert_eq!(app.current().unwrap().msg_id, "m2");
+
+        app.reload(vec![note("m0", "Person 0"), note("m1", "Person 1")], Some("m2".into()));
+
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.current().unwrap().msg_id, "m1");
+    }
+
+    #[test]
+    fn reload_preserves_the_filter_and_the_in_flight_and_failed_state() {
+        let mut app = app_with(2);
+        app.filter = "Person 1".into();
+        app.in_flight.insert("m0".into());
+        app.failed.insert("m1".into(), "boom".into());
+
+        app.reload(
+            vec![note("new9", "Person 9"), note("m0", "Person 0"), note("m1", "Person 1")],
+            None,
+        );
+
+        assert_eq!(app.filter, "Person 1");
+        assert!(app.in_flight.contains("m0"));
+        assert!(app.failed.contains_key("m1"));
+        assert_eq!(app.visible().len(), 1);
+        assert_eq!(app.visible()[0].msg_id, "m1");
     }
 }
