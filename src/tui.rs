@@ -275,14 +275,23 @@ pub fn spawn_worker(
     });
 }
 
-fn start_watcher(path: PathBuf, tx: Sender<()>) -> Option<RecommendedWatcher> {
+fn start_watcher(db_path: PathBuf, tx: Sender<()>) -> Option<RecommendedWatcher> {
+    let dir = db_path.parent()?.to_path_buf();
+    let prefix = db_path.file_name()?.to_str()?.to_string();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
-            let _ = tx.send(());
+        if let Ok(event) = res {
+            let touches_db = event.paths.iter().any(|p| {
+                p.file_name()
+                    .and_then(|f| f.to_str())
+                    .is_some_and(|f| f.starts_with(&prefix))
+            });
+            if touches_db {
+                let _ = tx.send(());
+            }
         }
     })
     .ok()?;
-    watcher.watch(&path, RecursiveMode::NonRecursive).ok()?;
+    watcher.watch(&dir, RecursiveMode::NonRecursive).ok()?;
     Some(watcher)
 }
 
@@ -637,18 +646,38 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn the_watcher_signals_when_the_watched_file_changes() {
+    fn the_watcher_signals_on_a_sqlite_write_to_the_db() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("messages.db");
-        std::fs::write(&path, b"seed").unwrap();
+        let db = dir.path().join("messages.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE messages (id TEXT);")
+            .unwrap();
 
         let (tx, rx) = channel();
-        let _watcher = super::start_watcher(path.clone(), tx).expect("watcher starts");
+        let _watcher = super::start_watcher(db.clone(), tx).expect("watcher starts");
+        std::thread::sleep(Duration::from_millis(300));
 
-        std::fs::write(&path, b"changed").unwrap();
+        conn.execute("INSERT INTO messages (id) VALUES ('x')", []).unwrap();
 
         let signal = rx.recv_timeout(Duration::from_secs(5));
-        assert!(signal.is_ok(), "expected a change signal within 5s");
+        assert!(signal.is_ok(), "watcher did not signal on a sqlite write within 5s");
+    }
+
+    #[test]
+    #[ignore]
+    fn the_watcher_ignores_writes_to_sibling_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("messages.db");
+        std::fs::write(&db, b"seed").unwrap();
+
+        let (tx, rx) = channel();
+        let _watcher = super::start_watcher(db.clone(), tx).expect("watcher starts");
+        std::thread::sleep(Duration::from_millis(300));
+
+        std::fs::write(dir.path().join("whatsapp.db"), b"noise").unwrap();
+
+        let signal = rx.recv_timeout(Duration::from_millis(1500));
+        assert!(signal.is_err(), "watcher should ignore sibling-file writes");
     }
 
     #[test]
