@@ -108,7 +108,13 @@ impl App {
         force || !self.in_flight.contains(&note.msg_id)
     }
 
-    pub fn rows(&self, cached: &HashSet<String>, durations: &HashMap<String, f64>) -> Vec<String> {
+    pub fn rows(
+        &self,
+        cached: &HashSet<String>,
+        durations: &HashMap<String, f64>,
+        width: usize,
+    ) -> Vec<String> {
+        let name_col = width.saturating_sub(26);
         self.visible()
             .iter()
             .map(|n| {
@@ -129,9 +135,21 @@ impl App {
                 } else {
                     " "
                 };
-                format!("{:<16} {:<28} {:>6} {}", when, n.label(), dur, mark)
+                format!("{:<16} {} {:>6} {}", when, fit(&n.label(), name_col), dur, mark)
             })
             .collect()
+    }
+}
+
+fn fit(s: &str, width: usize) -> String {
+    let count = s.chars().count();
+    if count <= width {
+        return format!("{s:<width$}");
+    }
+    match width {
+        0 => String::new(),
+        1 => "…".into(),
+        _ => s.chars().take(width - 1).chain(['…']).collect(),
     }
 }
 
@@ -177,7 +195,9 @@ pub fn draw(f: &mut Frame, app: &App, cached: &HashSet<String>, durations: &Hash
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(outer[0]);
 
-    let items: Vec<ListItem> = app.rows(cached, durations).into_iter().map(ListItem::new).collect();
+    let list_width = panes[0].width.saturating_sub(2) as usize;
+    let items: Vec<ListItem> =
+        app.rows(cached, durations, list_width).into_iter().map(ListItem::new).collect();
     let mut state = ListState::default();
     state.select(Some(app.selected));
     let list = List::new(items)
@@ -500,7 +520,7 @@ mod tests {
     #[test]
     fn renders_rows_with_name_and_duration() {
         let app = app_with(2);
-        let rows = app.rows(&HashSet::new(), &HashMap::new());
+        let rows = app.rows(&HashSet::new(), &HashMap::new(), 60);
         assert_eq!(rows.len(), 2);
         assert!(rows[0].contains("Person 0"));
         assert!(rows[0].contains("~0:01"));
@@ -511,7 +531,7 @@ mod tests {
         let app = app_with(2);
         let mut cached = HashSet::new();
         cached.insert("m0".to_string());
-        let rows = app.rows(&cached, &HashMap::new());
+        let rows = app.rows(&cached, &HashMap::new(), 60);
         assert!(rows[0].contains('✓'));
         assert!(!rows[1].contains('✓'));
     }
@@ -521,7 +541,7 @@ mod tests {
         let app = app_with(2);
         let mut durations = HashMap::new();
         durations.insert("m0".to_string(), 7.0);
-        let rows = app.rows(&HashSet::new(), &durations);
+        let rows = app.rows(&HashSet::new(), &durations, 60);
         assert!(rows[0].contains("0:07"));
         assert!(!rows[0].contains("~0:07"));
         assert!(rows[1].contains("~0:01"));
@@ -531,9 +551,30 @@ mod tests {
     fn marks_rows_whose_media_acquisition_failed() {
         let mut app = app_with(2);
         app.failed.insert("m0".to_string(), "audio unavailable".into());
-        let rows = app.rows(&HashSet::new(), &HashMap::new());
+        let rows = app.rows(&HashSet::new(), &HashMap::new(), 60);
         assert!(rows[0].contains('⚠'));
         assert!(!rows[1].contains('⚠'));
+    }
+
+    #[test]
+    fn rows_fit_the_given_width_and_keep_the_mark_visible() {
+        let app = app_with(1);
+        let mut cached = HashSet::new();
+        cached.insert("m0".to_string());
+        let rows = app.rows(&cached, &HashMap::new(), 40);
+        assert_eq!(rows[0].chars().count(), 40);
+        assert!(rows[0].ends_with('✓'));
+        assert!(rows[0].contains("~0:01"));
+    }
+
+    #[test]
+    fn rows_truncate_a_long_name_so_the_duration_and_mark_stay_visible() {
+        let mut app = app_with(1);
+        app.notes[0].display_name = "A Very Long Contact Name That Overflows The Pane".into();
+        let rows = app.rows(&HashSet::new(), &HashMap::new(), 40);
+        assert_eq!(rows[0].chars().count(), 40);
+        assert!(rows[0].contains('…'));
+        assert!(rows[0].contains("~0:01"));
     }
 
     #[test]
