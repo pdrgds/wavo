@@ -3,9 +3,13 @@ use crate::model::VoiceNote;
 use crate::transcribe::Transcriber;
 use crate::wa_store::NoteSource;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
+    MouseEventKind,
+};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Text;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
@@ -33,7 +37,14 @@ pub struct App {
     pub in_flight: HashSet<String>,
     pub failed: HashMap<String, String>,
     pub fatal: Option<String>,
+    pub selection: Option<Selection>,
     pub should_quit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Selection {
+    pub anchor: Position,
+    pub head: Position,
 }
 
 impl App {
@@ -47,6 +58,7 @@ impl App {
             in_flight: HashSet::new(),
             failed: HashMap::new(),
             fatal: None,
+            selection: None,
             should_quit: false,
         }
     }
@@ -83,10 +95,14 @@ impl App {
     }
 
     pub fn refresh_preview(&mut self, cache: &crate::cache::Cache, model: &str, language: &str) {
-        self.preview = self
+        let preview = self
             .current()
             .and_then(|n| cache.get_transcript(&n.msg_id, &n.chat_jid, model, language).ok())
             .flatten();
+        if preview != self.preview {
+            self.selection = None;
+        }
+        self.preview = preview;
     }
 
     pub fn display_status(&self) -> Status {
@@ -153,6 +169,84 @@ fn fit(s: &str, width: usize) -> String {
     }
 }
 
+impl Selection {
+    fn rows(self, pane: Rect) -> Vec<(u16, std::ops::Range<u16>)> {
+        let (start, end) = if (self.anchor.y, self.anchor.x) <= (self.head.y, self.head.x) {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        };
+        (start.y..=end.y)
+            .map(|y| {
+                let from = if y == start.y { start.x } else { pane.left() };
+                let to = if y == end.y { end.x + 1 } else { pane.right() };
+                (y, from..to)
+            })
+            .collect()
+    }
+}
+
+impl App {
+    pub fn start_selection(&mut self, at: Position, pane: Rect) {
+        self.selection = pane.contains(at).then_some(Selection { anchor: at, head: at });
+    }
+
+    pub fn extend_selection(&mut self, to: Position, pane: Rect) {
+        if let Some(sel) = &mut self.selection {
+            sel.head = Position::new(
+                to.x.min(pane.right().saturating_sub(1)).max(pane.left()),
+                to.y.min(pane.bottom().saturating_sub(1)).max(pane.top()),
+            );
+        }
+    }
+
+    pub fn finish_selection(&mut self) -> Option<Selection> {
+        let sel = self.selection.filter(|s| s.anchor != s.head);
+        if sel.is_none() {
+            self.selection = None;
+        }
+        sel
+    }
+}
+
+pub fn selected_text(screen: &Buffer, pane: Rect, sel: Selection) -> String {
+    sel.rows(pane)
+        .into_iter()
+        .map(|(y, xs)| {
+            xs.filter_map(|x| screen.cell((x, y)).map(|c| c.symbol()))
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn panes(area: Rect) -> (Rect, Rect, Rect) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(area);
+
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(outer[0]);
+
+    (panes[0], panes[1], outer[1])
+}
+
+pub fn transcript_area(area: Rect) -> Rect {
+    panes(area).1.inner(Margin::new(1, 1))
+}
+
+fn copy_to_clipboard(text: String) {
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set_text(text);
+    }
+}
+
 pub enum Job {
     Transcribe { note: VoiceNote, force: bool },
 }
@@ -170,6 +264,7 @@ impl App {
                 self.failed.remove(&msg_id);
                 if self.current().map(|n| n.msg_id) == Some(msg_id) {
                     self.preview = Some(text);
+                    self.selection = None;
                 }
             }
             WorkerMsg::Failed { msg_id, error } => {
@@ -185,17 +280,9 @@ impl App {
 }
 
 pub fn draw(f: &mut Frame, app: &App, cached: &HashSet<String>, durations: &HashMap<String, f64>) {
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(f.area());
+    let (list_pane, transcript_pane, help_line) = panes(f.area());
 
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(outer[0]);
-
-    let list_width = panes[0].width.saturating_sub(2) as usize;
+    let list_width = list_pane.width.saturating_sub(2) as usize;
     let items: Vec<ListItem> =
         app.rows(cached, durations, list_width).into_iter().map(ListItem::new).collect();
     let mut state = ListState::default();
@@ -206,7 +293,7 @@ pub fn draw(f: &mut Frame, app: &App, cached: &HashSet<String>, durations: &Hash
             app.notes.len()
         )))
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    f.render_stateful_widget(list, panes[0], &mut state);
+    f.render_stateful_widget(list, list_pane, &mut state);
 
     let title = app
         .current()
@@ -224,15 +311,25 @@ pub fn draw(f: &mut Frame, app: &App, cached: &HashSet<String>, durations: &Hash
         Paragraph::new(Text::from(body))
             .wrap(Wrap { trim: true })
             .block(Block::default().borders(Borders::ALL).title(title)),
-        panes[1],
+        transcript_pane,
     );
+    if let Some(sel) = app.selection {
+        let highlight = Style::default().add_modifier(Modifier::REVERSED);
+        for (y, xs) in sel.rows(transcript_area(f.area())) {
+            for x in xs {
+                if let Some(cell) = f.buffer_mut().cell_mut((x, y)) {
+                    cell.set_style(highlight);
+                }
+            }
+        }
+    }
 
     let help = if app.filtering {
         format!("filter: {}", app.filter)
     } else {
         "↑↓ move   ⏎ transcribe   / filter   y copy   r re-transcribe   R refresh   q quit".into()
     };
-    f.render_widget(Paragraph::new(help), outer[1]);
+    f.render_widget(Paragraph::new(help), help_line);
 }
 
 pub fn spawn_worker(
@@ -372,8 +469,11 @@ pub fn run(
 
     let mut terminal = ratatui::init();
     let outcome = (|| -> Result<()> {
+        crossterm::execute!(std::io::stdout(), EnableMouseCapture)?;
         loop {
-            terminal.draw(|f| draw(f, &app, &cached, &durations))?;
+            let frame = terminal.draw(|f| draw(f, &app, &cached, &durations))?;
+            let pane = transcript_area(frame.area);
+            let screen = frame.buffer;
 
             while let Ok(msg) = results.try_recv() {
                 if let WorkerMsg::Done { msg_id, duration_secs, .. } = &msg {
@@ -394,10 +494,37 @@ pub fn run(
             if !event::poll(Duration::from_millis(100))? {
                 continue;
             }
-            let Event::Key(key) = event::read()? else { continue };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
+            let key = match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => key,
+                Event::Mouse(mouse) => {
+                    let at = Position::new(mouse.column, mouse.row);
+                    match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) => app.start_selection(at, pane),
+                        MouseEventKind::Drag(MouseButton::Left) => app.extend_selection(at, pane),
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            if let Some(sel) = app.finish_selection() {
+                                copy_to_clipboard(selected_text(screen, pane, sel));
+                            }
+                        }
+                        MouseEventKind::ScrollDown => {
+                            app.select_next();
+                            app.refresh_preview(&cache, &model, &language);
+                        }
+                        MouseEventKind::ScrollUp => {
+                            app.select_prev();
+                            app.refresh_preview(&cache, &model, &language);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                Event::Resize(..) => {
+                    app.selection = None;
+                    continue;
+                }
+                _ => continue,
+            };
+            app.selection = None;
 
             if app.filtering {
                 match key.code {
@@ -427,9 +554,7 @@ pub fn run(
                 }
                 KeyCode::Char('y') => {
                     if let Some(text) = app.preview.clone() {
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                            let _ = cb.set_text(text);
-                        }
+                        copy_to_clipboard(text);
                     }
                 }
                 KeyCode::Enter | KeyCode::Char('r') => {
@@ -452,6 +577,7 @@ pub fn run(
         }
         Ok(())
     })();
+    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     outcome
 }
@@ -748,6 +874,107 @@ mod tests {
 
         assert_eq!(app.selected, 1);
         assert_eq!(app.current().unwrap().msg_id, "m1");
+    }
+
+    fn drawn(app: &App, width: u16, height: u16) -> (Buffer, Rect) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        let frame = terminal.draw(|f| draw(f, app, &HashSet::new(), &HashMap::new())).unwrap();
+        (frame.buffer.clone(), transcript_area(frame.area))
+    }
+
+    #[test]
+    fn selecting_the_whole_transcript_pane_copies_only_the_transcript_as_one_line() {
+        let mut app = app_with(5);
+        let transcript = "um dois tres quatro cinco seis sete oito nove dez onze doze treze";
+        app.preview = Some(transcript.into());
+        let (screen, pane) = drawn(&app, 60, 12);
+
+        app.start_selection(Position::new(pane.left(), pane.top()), pane);
+        app.extend_selection(Position::new(pane.right() - 1, pane.bottom() - 1), pane);
+        let sel = app.finish_selection().expect("a drag makes a selection");
+
+        assert_eq!(selected_text(&screen, pane, sel), transcript);
+    }
+
+    #[test]
+    fn a_backwards_drag_selects_from_the_head_to_the_anchor() {
+        let screen = Buffer::with_lines(["abcdef", "ghijkl", "mnopqr"]);
+        let pane = Rect::new(0, 0, 6, 3);
+        let sel = Selection { anchor: Position::new(4, 1), head: Position::new(2, 0) };
+        assert_eq!(selected_text(&screen, pane, sel), "cdef ghijk");
+    }
+
+    #[test]
+    fn a_press_outside_the_transcript_pane_starts_no_selection() {
+        let mut app = app_with(1);
+        let pane = Rect::new(10, 1, 6, 3);
+        app.start_selection(Position::new(2, 2), pane);
+        assert_eq!(app.selection, None);
+    }
+
+    #[test]
+    fn dragging_past_the_pane_edge_stops_at_the_edge() {
+        let mut app = app_with(1);
+        let pane = Rect::new(10, 1, 6, 3);
+        app.start_selection(Position::new(12, 1), pane);
+        app.extend_selection(Position::new(40, 20), pane);
+        assert_eq!(app.selection.unwrap().head, Position::new(15, 3));
+        app.extend_selection(Position::new(0, 0), pane);
+        assert_eq!(app.selection.unwrap().head, Position::new(10, 1));
+    }
+
+    #[test]
+    fn a_click_without_a_drag_copies_nothing_and_clears_the_selection() {
+        let mut app = app_with(1);
+        let pane = Rect::new(10, 1, 6, 3);
+        app.start_selection(Position::new(12, 2), pane);
+        assert_eq!(app.finish_selection(), None);
+        assert_eq!(app.selection, None);
+    }
+
+    #[test]
+    fn the_selection_is_highlighted_in_the_transcript_pane_only() {
+        let mut app = app_with(5);
+        app.preview = Some("um dois tres quatro cinco seis sete oito nove dez".into());
+        let (_, pane) = drawn(&app, 60, 12);
+        let row = pane.top() + 2;
+        app.selection = Some(Selection {
+            anchor: Position::new(pane.left(), row),
+            head: Position::new(pane.left() + 3, row),
+        });
+
+        let (screen, _) = drawn(&app, 60, 12);
+
+        assert!(screen[(pane.left() + 1, row)].modifier.contains(Modifier::REVERSED));
+        assert!(!screen[(pane.left() + 5, row)].modifier.contains(Modifier::REVERSED));
+        assert!(!screen[(1, row)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_new_transcript_for_the_current_note_clears_the_selection() {
+        let mut app = app_with(1);
+        app.selection = Some(Selection { anchor: Position::new(1, 1), head: Position::new(3, 1) });
+        app.apply(WorkerMsg::Done { msg_id: "m0".into(), text: "novo".into(), duration_secs: 1.0 });
+        assert_eq!(app.selection, None);
+    }
+
+    #[test]
+    fn refreshing_an_unchanged_preview_keeps_the_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::cache::Cache::open_at(dir.path()).unwrap();
+        cache.put_transcript("m0", "c", "turbo", "pt", "texto", 1).unwrap();
+        let mut app = app_with(2);
+        app.refresh_preview(&cache, "turbo", "pt");
+        let sel = Selection { anchor: Position::new(1, 1), head: Position::new(3, 1) };
+        app.selection = Some(sel);
+
+        app.refresh_preview(&cache, "turbo", "pt");
+        assert_eq!(app.selection, Some(sel));
+
+        app.select_next();
+        app.refresh_preview(&cache, "turbo", "pt");
+        assert_eq!(app.selection, None);
     }
 
     #[test]

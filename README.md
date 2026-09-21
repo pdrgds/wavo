@@ -37,7 +37,8 @@ By default `wavo` looks for the bridge store at
 
 | Key | Action |
 |---|---|
-| `↑` `↓` | Move |
+| `↑` `↓` / scroll | Move |
+| Drag in transcript | Select text and copy it |
 | `⏎` | Transcribe |
 | `r` | Re-transcribe |
 | `/` | Filter by sender |
