@@ -1,5 +1,6 @@
 mod cache;
 mod crypto;
+mod headless;
 mod media;
 mod model;
 mod transcribe;
@@ -16,20 +17,29 @@ use std::sync::mpsc;
 #[derive(Parser)]
 #[command(name = "wavo", about = "Browse and transcribe WhatsApp voice notes")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     #[arg(long, default_value_t = 50)]
     limit: usize,
 
-    #[arg(long, default_value = "pt")]
+    #[arg(long, default_value = "pt", global = true)]
     lang: String,
 
-    #[arg(long, default_value = "large-v3-turbo")]
+    #[arg(long, default_value = "large-v3-turbo", global = true)]
     model: String,
 
     #[arg(long)]
     from: Option<String>,
 
-    #[arg(long)]
+    #[arg(long, global = true)]
     store: Option<PathBuf>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    #[command(about = "Transcribe one voice note and print the text")]
+    Transcribe { chat_jid: String, msg_id: String },
 }
 
 fn default_store_path() -> PathBuf {
@@ -67,6 +77,19 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     let store_path = args.store.clone().unwrap_or_else(default_store_path);
+    if let Some(Command::Transcribe { chat_jid, msg_id }) = &args.command {
+        let dirs = directories::ProjectDirs::from("", "", "wavo")
+            .context("resolving the cache directory")?;
+        let cache_dir = dirs.data_dir().to_path_buf();
+        std::fs::create_dir_all(&cache_dir)?;
+        let cache = cache::Cache::open_at(&cache_dir)?;
+        let model_file = transcribe::model_path_in(&cache_dir, &args.model);
+        let text = headless::transcribe_one(
+            &store_path, &cache, &model_file, &args.model, &args.lang, chat_jid, msg_id,
+        )?;
+        println!("{}", text.trim());
+        return Ok(());
+    }
     let store = wa_store::BridgeStore::open(&store_path)
         .context("opening the whatsapp-bridge store")?;
     let notes = store.load_notes(args.from.as_deref(), args.limit)?;
