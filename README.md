@@ -28,6 +28,7 @@ wavo --limit 200
 wavo --lang auto      # default: pt
 wavo --from "Ana"
 wavo --store /path/to/whatsapp-bridge/store
+wavo transcribe <chat_jid> <msg_id>   # print one transcript, using the cache
 ```
 
 By default `wavo` looks for the bridge store at

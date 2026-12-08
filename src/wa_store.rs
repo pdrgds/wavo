@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const FILTER_SEARCH_DEPTH: usize = 2000;
+const NOTE_COLUMNS: &str = "m.id, m.chat_jid, m.sender, m.timestamp, m.filename, m.file_length,
+                    m.url, m.media_key, m.file_sha256, m.file_enc_sha256, c.name";
 
 #[derive(Debug)]
 pub struct BridgeStore {
@@ -39,17 +41,32 @@ impl BridgeStore {
     }
 
     pub fn list_voice_notes(&self, limit: usize) -> Result<Vec<crate::model::VoiceNote>> {
-        let mut stmt = self.messages.prepare(
-            "SELECT m.id, m.chat_jid, m.sender, m.timestamp, m.filename, m.file_length,
-                    m.url, m.media_key, m.file_sha256, m.file_enc_sha256, c.name
-             FROM messages m
-             LEFT JOIN chats c ON c.jid = m.chat_jid
-             WHERE m.media_type = 'audio' AND m.is_from_me = 0
-             ORDER BY m.timestamp DESC
-             LIMIT ?1",
-        )?;
+        self.query_notes(
+            &format!(
+                "SELECT {NOTE_COLUMNS} FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+                 WHERE m.media_type = 'audio' AND m.is_from_me = 0
+                 ORDER BY m.timestamp DESC
+                 LIMIT ?1"
+            ),
+            rusqlite::params![limit as i64],
+        )
+    }
 
-        let rows = stmt.query_map([limit as i64], |row| {
+    pub fn find_audio(&self, chat_jid: &str, msg_id: &str) -> Result<Option<crate::model::VoiceNote>> {
+        let mut notes = self.query_notes(
+            &format!(
+                "SELECT {NOTE_COLUMNS} FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+                 WHERE m.media_type = 'audio' AND m.chat_jid = ?1 AND m.id = ?2
+                 LIMIT 1"
+            ),
+            rusqlite::params![chat_jid, msg_id],
+        )?;
+        Ok(notes.pop())
+    }
+
+    fn query_notes<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<Vec<crate::model::VoiceNote>> {
+        let mut stmt = self.messages.prepare(sql)?;
+        let rows = stmt.query_map(params, |row| {
             let chat_jid: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
             let sender: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
             let ts: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
@@ -270,6 +287,17 @@ mod tests {
         let notes = store.list_voice_notes(10).unwrap();
         assert_eq!(notes.len(), 2);
         assert!(notes.iter().any(|n| n.msg_id == "m2" && n.filename.is_empty()));
+    }
+
+    #[test]
+    fn find_audio_returns_the_note_by_chat_and_id() {
+        let dir = tempfile::tempdir().unwrap();
+        write_store_fixture(dir.path());
+        let store = BridgeStore::open(dir.path()).unwrap();
+        let note = store.find_audio("c1@s.whatsapp.net", "m2").unwrap().unwrap();
+        assert_eq!(note.msg_id, "m2");
+        assert!(store.find_audio("c1@s.whatsapp.net", "missing").unwrap().is_none());
+        assert!(store.find_audio("other@s.whatsapp.net", "m2").unwrap().is_none());
     }
 
     #[test]
